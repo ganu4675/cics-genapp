@@ -1,0 +1,131 @@
+name: GenApp delivery
+on:
+  workflow_call:
+    secrets:
+      GCP_SA_KEY:
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  REGION: ${{ vars.GCP_REGION || 'us-central1' }}
+
+jobs:
+  authenticate:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/gcp
+        with:
+          credentials: ${{ secrets.GCP_SA_KEY }}
+      - name: Prepare registry and private application data
+        run: |
+          gcloud services enable run.googleapis.com artifactregistry.googleapis.com storage.googleapis.com iam.googleapis.com
+          if ! gcloud artifacts repositories describe genapp --location="$REGION" >/dev/null 2>&1; then
+            gcloud artifacts repositories create genapp --repository-format=docker --location="$REGION"
+          fi
+          if ! gcloud iam service-accounts describe "$RUNTIME" >/dev/null 2>&1; then
+            gcloud iam service-accounts create genapp-runtime --display-name="GenApp runtime"
+          fi
+          if ! gcloud storage buckets describe "gs://$BUCKET" >/dev/null 2>&1; then
+            gcloud storage buckets create "gs://$BUCKET" --location="$REGION" --uniform-bucket-level-access --public-access-prevention
+          fi
+          gcloud storage buckets add-iam-policy-binding "gs://$BUCKET" \
+            --member="serviceAccount:$RUNTIME" --role=roles/storage.objectUser
+
+  publish:
+    needs: authenticate
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        app: [backend, frontend]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: image-${{ matrix.app }}
+      - uses: ./.github/actions/gcp
+        with:
+          credentials: ${{ secrets.GCP_SA_KEY }}
+      - name: Publish and verify image
+        env:
+          APP: ${{ matrix.app }}
+        run: |
+          gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
+          docker load -i "$APP.tar"
+          tag="genapp-$APP:$GITHUB_SHA"
+          docker tag "$tag" "$REGISTRY/$tag"
+          docker push "$REGISTRY/$tag"
+          gcloud artifacts docker images describe "$REGISTRY/$tag"
+
+  deploy:
+    needs: publish
+    runs-on: ubuntu-latest
+    outputs:
+      frontend: ${{ steps.release.outputs.frontend }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/gcp
+        with:
+          credentials: ${{ secrets.GCP_SA_KEY }}
+      - name: Deploy backend, configure proxy and verify frontend
+        id: release
+        shell: bash
+        run: |
+          flags=(--region="$REGION" --port=8080 --allow-unauthenticated --quiet)
+          gcloud run deploy genapp-backend "${flags[@]}" --image="$REGISTRY/genapp-backend:$GITHUB_SHA" \
+            --service-account="$RUNTIME" --memory=1Gi --set-env-vars="GENAPP_BUCKET=$BUCKET"
+          backend=$(gcloud run services describe genapp-backend --region="$REGION" --format='value(status.url)')
+          curl -fsS --retry 6 --retry-all-errors "$backend/api/health" | jq -e '.data.status == "UP"'
+          gcloud run deploy genapp-frontend "${flags[@]}" --image="$REGISTRY/genapp-frontend:$GITHUB_SHA" \
+            --set-env-vars="API_ORIGIN=$backend"
+          frontend=$(gcloud run services describe genapp-frontend --region="$REGION" --format='value(status.url)')
+          curl -fsS --retry 6 --retry-all-errors "$frontend/health"
+          curl -fsS --retry 6 --retry-all-errors "$frontend/api/health" | jq -e '.data.status == "UP"'
+          echo "frontend=$frontend" >> "$GITHUB_OUTPUT"
+          echo "Verified [frontend]($frontend) and [backend]($backend/api/health) for $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+
+  playwright:
+    needs: deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      BASE_URL: ${{ needs.deploy.outputs.frontend }}
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: |
+          test -n "$BASE_URL"
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Run all 20 scenarios against the deployed frontend
+        id: suite
+        continue-on-error: true
+        run: npm run e2e
+      - name: Retain HTML, JSON, screenshots, traces and video
+        if: always()
+        uses: actions/upload-artifact@v4
+        id: evidence
+        with:
+          name: playwright-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            frontend/playwright-report/
+            frontend/results.json
+            frontend/test-results/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Publish results and enforce 90 percent
+        if: always()
+        env:
+          REPORT_URL: ${{ steps.evidence.outputs.artifact-url }}
+          SUITE_OUTCOME: ${{ steps.suite.outcome }}
+        run: python3 ../tests/score.py >> "$GITHUB_STEP_SUMMARY"

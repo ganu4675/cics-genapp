@@ -1,0 +1,128 @@
+name: GenApp CI and delivery
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: genapp-main
+  cancel-in-progress: false
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Verify the analysis baseline and workflow definitions
+        run: |
+          echo 'b6e696cbd05601107e8c331f5239a7231b10e928d781e0dd839e4619ab659b5a  docs/analysis-v1.md' | sha256sum --check
+          docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.9 -color .github/workflows/*.yml
+      - name: Review types and formatting
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run check
+          npx prettier --check src e2e ./*.ts
+
+  backend:
+    needs: review
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - run: mvn -B -ntp -f backend/pom.xml verify
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backend
+          path: backend/target/genapp-1.0.0.jar
+          if-no-files-found: error
+
+  frontend:
+    needs: review
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - working-directory: frontend
+        run: |
+          npm ci
+          npm test
+          npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend
+          path: frontend/dist
+          if-no-files-found: error
+
+  functional:
+    needs: backend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/download-artifact@v4
+        with:
+          name: backend
+      - name: Enforce 90 percent on 50 local API cases
+        shell: bash
+        env:
+          PORT: '8181'
+        run: |
+          java -jar genapp-1.0.0.jar &
+          pid=$!
+          trap 'kill "$pid"' EXIT
+          curl -fsS --retry 8 --retry-connrefused --retry-delay 2 http://localhost:8181/api/health
+          python3 tests/functional.py 2>&1 | tee functional.txt
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: functional
+          path: functional.txt
+
+  images:
+    needs: [frontend, functional]
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        app: [frontend, backend]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.app }}
+          path: ${{ matrix.app == 'backend' && 'backend/target' || 'frontend/dist' }}
+      - env:
+          APP: ${{ matrix.app }}
+        run: |
+          docker build -t "genapp-$APP:$GITHUB_SHA" "$APP"
+          docker save "genapp-$APP:$GITHUB_SHA" -o "$APP.tar"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ matrix.app }}
+          path: ${{ matrix.app }}.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  delivery:
+    needs: images
+    uses: ./.github/workflows/cd.yml
+    secrets:
+      GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}

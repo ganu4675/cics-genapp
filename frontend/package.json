@@ -1,0 +1,27 @@
+{
+  "name": "genapp-ui",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "test": "vitest run",
+    "e2e": "playwright test",
+    "check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "5.2.5",
+    "react": "19.2.4",
+    "react-dom": "19.2.4"
+  },
+  "devDependencies": {
+    "@types/react": "19.2.7",
+    "@types/react-dom": "19.2.3",
+    "@types/node": "22.15.30",
+    "typescript": "5.9.3",
+    "vite": "7.3.2",
+    "vitest": "4.0.18",
+    "@playwright/test": "1.58.2",
+    "prettier": "3.6.2"
+  }
+}
