@@ -1,0 +1,23 @@
+server {
+    listen 8080;
+    root /usr/share/nginx/html;
+
+    location = /health {
+        default_type text/plain;
+        return 200 "OK";
+    }
+
+    location /api/ {
+        proxy_pass ${API_ORIGIN};
+        proxy_ssl_server_name on;
+        proxy_ssl_verify on;
+        proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+        proxy_ssl_verify_depth 4;
+        proxy_set_header Host $proxy_host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}
