@@ -22,18 +22,13 @@ jobs:
           credentials: ${{ secrets.GCP_SA_KEY }}
       - name: Prepare registry and private application data
         run: |
-          gcloud services enable run.googleapis.com artifactregistry.googleapis.com storage.googleapis.com iam.googleapis.com
+          gcloud services enable run.googleapis.com artifactregistry.googleapis.com storage.googleapis.com
           if ! gcloud artifacts repositories describe genapp --location="$REGION" >/dev/null 2>&1; then
             gcloud artifacts repositories create genapp --repository-format=docker --location="$REGION"
-          fi
-          if ! gcloud iam service-accounts describe "$RUNTIME" >/dev/null 2>&1; then
-            gcloud iam service-accounts create genapp-runtime --display-name="GenApp runtime"
           fi
           if ! gcloud storage buckets describe "gs://$BUCKET" >/dev/null 2>&1; then
             gcloud storage buckets create "gs://$BUCKET" --location="$REGION" --uniform-bucket-level-access --public-access-prevention
           fi
-          gcloud storage buckets add-iam-policy-binding "gs://$BUCKET" \
-            --member="serviceAccount:$RUNTIME" --role=roles/storage.objectUser
 
   publish:
     needs: authenticate
@@ -73,10 +68,13 @@ jobs:
       - name: Deploy backend, configure proxy and verify frontend
         id: release
         shell: bash
+        env:
+          SERVICE_ACCOUNT: ${{ fromJSON(secrets.GCP_SA_KEY).client_email }}
         run: |
-          flags=(--region="$REGION" --port=8080 --allow-unauthenticated --quiet)
+          : "${SERVICE_ACCOUNT:?GCP_SA_KEY must contain client_email}"
+          flags=(--region="$REGION" --service-account="$SERVICE_ACCOUNT" --port=8080 --allow-unauthenticated --quiet)
           gcloud run deploy genapp-backend "${flags[@]}" --image="$REGISTRY/genapp-backend:$GITHUB_SHA" \
-            --service-account="$RUNTIME" --memory=1Gi --set-env-vars="GENAPP_BUCKET=$BUCKET"
+            --memory=1Gi --set-env-vars="GENAPP_BUCKET=$BUCKET"
           backend=$(gcloud run services describe genapp-backend --region="$REGION" --format='value(status.url)')
           curl -fsS --retry 6 --retry-all-errors "$backend/api/health" | jq -e '.data.status == "UP"'
           gcloud run deploy genapp-frontend "${flags[@]}" --image="$REGISTRY/genapp-frontend:$GITHUB_SHA" \
